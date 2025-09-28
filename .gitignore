@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+.envrc
+dist/
+build/
+*.egg-info/
+.ipynb_checkpoints/
+.vscode/
