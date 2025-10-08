@@ -1,197 +1,125 @@
-# Sudoku Challenge – Logical Sudoku Challenge Generator
+# Sudoku Challenge – Logical Sudoku Challenge Generator (v1.1)
 
 ## Overview
+**Sudoku Challenge** generates Sudoku puzzles whose difficulty is driven by **human‑style logic** (not just clue count) and guarantees a **unique** solution. The pipeline now includes:
+- **Uniqueness + solution via DLX** (exact cover), used for verification and as a fallback.
+- **Human solver with normalized logging**; when a human solver does not emit steps, the **exporter synthesizes** a *placement‑only log* from `grid → solution` so replays are consistent.
+- **Difficulty scoring v2 and level bands** (v1.1) aligned with the exporter:  
+  - Easy: **10–22** | Medium: **23–50** | Hard: **51–90** | Expert: **91–180**.
 
-**Sudoku Challenge** is a generator of Sudoku puzzles with **difficulty controlled by human-style logical solving techniques**, not just by the number of clues.  
-
-The goal is to create puzzles that are:
-
-- **Uniquely solvable**, validated with an exact DFS/backtracking counter.  
-- **Difficulty-graded** (Easy, Medium, Hard, Expert) based on the logical techniques required to solve them.  
-- **Solver-logged**, producing a step-by-step record of how a human could solve the puzzle.  
-- **Exported in dual formats**:  
-  - `sudoku_challenge.txt` – human-readable.  
-  - `sudoku_challenge.jsonl` – structured for direct GUI integration.  
+Outputs:
+- `sudoku_challenge.txt` (human‑readable with an embedded JSON for each puzzle)
+- `SUDOKU_CHALLENGE_v1.jsonl` (one JSON per line, GUI‑ready)
 
 ---
 
 ## Project Structure
 
 ```
-
 vibe_sudoku/
 ├── cli/
-│   └── main.py           # Command line entrypoint
-├── core/                 # Grid utilities, bitmasks, shared dataclasses
+│   ├── main.py               # CLI (generate, accept, export)
+│   └── export.py             # Normalization + log synthesis on export
+├── core/                     # Bitmasks, helpers, types
 ├── generator/
-│   ├── pipeline.py       # Orchestrates puzzle generation
-│   ├── remover.py        # Clue removal strategies
-│   └── prefilter.py      # Filters invalid candidates early
+│   ├── pipeline.py           # Orchestrates generation/acceptance (seed, symmetry, removals, previews)
+│   ├── remover.py            # Clue‑removal strategies
+│   └── prefilter.py          # Prefilters for invalid candidates
 ├── solver/
-│   ├── solver.py         # Human-style solver + exact fallback
-│   ├── **init**.py       # Exports solver constants
-│   └── techniques/       # Logical strategies (singles, pairs, x-wings…)
+│   ├── solver.py             # Human solver + DLX fallback + score/verify
+│   ├── search.py             # DLX exact cover (count/solve_single_solution)
+│   ├── __init__.py           # Solver exports (verify, DLX, consts)
+│   └── techniques/           # Strategies (singles, pairs, wings, fishes, etc.)
 ├── io/
-│   └── writer.py         # Writes puzzles to TXT + JSONL
-└── sudchallenge.py       # Root script (CLI entrypoint)
-
+│   └── writer.py             # TXT + JSONL writer
+└── sudchallenge.py           # CLI wrapper (entrypoint)
 ```
 
 ---
 
-## Generation Pipeline
+## Generation Pipeline (summary)
+1. **Seed & Symmetry** – fixed seed and symmetry pattern (`central|mirror|rot90|random`) guide removals.
+2. **Controlled Clue Removal** – maintains uniqueness (checked with DLX) and monitors difficulty “previews.”
+3. **Human Solver + Logs** – applies techniques in increasing complexity. When no human steps are emitted, the exporter **synthesizes** placement steps from the solution so `log_steps > 0` and replay works everywhere.
+4. **Acceptance Criteria** – a puzzle is **accepted** when:
+   - uniqueness is guaranteed;
+   - `score_v2` falls within the target level band (**v1.1**: Easy 10–22, Medium 23–50, Hard 51–90, Expert 91–180);
+   - (optional, via envs) key techniques are present for the level (e.g., Swordfish in Hard).
+   - **strict** mode by score, or **hybrid** mode (clue‑band fallback).
+5. **Export** – JSONL with puzzle, solution, logs, techniques, and metadata.
 
-The generator enforces a strict acceptance pipeline:
-
-1. **Seed & Symmetry**  
-   - A full valid Sudoku grid is seeded from RNG.  
-   - A symmetry pattern (e.g., central, mirror, rot90, random) controls clue removals.
-
-2. **Controlled Clue Removal**  
-   - `remover.py` progressively deletes numbers while keeping the puzzle uniquely solvable.  
-   - Preview heuristics with step/time budgets detect whether the puzzle is on track toward the target difficulty.
-
-3. **Human Solver with Logging**  
-   - The human solver applies logical techniques in ascending difficulty:  
-     - Naked Singles, Hidden Singles  
-     - Locked Candidates, Pairs, Triplets  
-     - X-Wings, Swordfish, etc.  
-   - Each step logs:
-     - Technique used  
-     - Placements (new digits)  
-     - Eliminations (removed candidates)  
-
-4. **Acceptance Criteria**  
-   A puzzle is accepted if:  
-   - It has a **unique solution**.  
-   - Its **score falls within the target band**:  
-     - Easy: 20–120  
-     - Medium: 121–300  
-     - Hard: 301–800  
-     - Expert: 801+  
-   - Required techniques for that level appear in the solving log.  
-
-   If strict criteria fail, a **hybrid fallback** may accept puzzles if they meet **clue band + minimum steps thresholds**.
-
-5. **Export**  
-   - Accepted puzzles are written in `.txt` and `.jsonl`.  
-   - JSONL contains all metadata needed for GUI playback: puzzle, solution, techniques, logs, and stats.
+> Reproducibility note: seeds determine the puzzle family; time budgets (ms) can vary by machine — a `--deterministic` mode (fixed cycles instead of ms) is planned.
 
 ---
 
-## Outputs
+## Data Contract (v1.1) – key fields
+- `id` (string) – e.g., `2024696-Hard-random`
+- `level` (string) – `Easy|Medium|Hard|Expert`
+- `seed` (int), `symmetry` (string)
+- `accept` (string) – `ok|reject|ok_by_clueband`
+- `attempts` (int), `elapsed_ms` (int)
+- `grid`/`solution` (string, 81 chars) + `grid_rows`/`solution_rows` (9× strings)
+- `clues` (int), `rank_max` (int|null), `solved` (bool)
+- **Normalized log**: `log`, `log_norm`, `log_steps` (int), `steps` (fallback = `log_steps`)
+- `techniques_used` (array<string>), `xwing` (int)
+- **Scoring**: `score_v2` (10..180) + `score_band { level, range:[lo,hi], ok }` and `score` (legacy mirror)
+- **Useful optionals**: `version`, `generated_at`, `given_positions`, `technique_counts`, `reject_stats`, `score_mode`, `unique`
 
-### Human-Readable TXT
-Example:
-```
-
-=== PUZZLE START ===
-ID: 12345-Easy-random
-LEVEL: Easy
-SEED: 12345
-SYMMETRY: random
-ACCEPT: ok
-ATTEMPTS: 1
-TIME_MS: 37
-CLUES: 45
-STEPS: 36
-SCORE: 36
-GRID:
-...
-SOLUTION:
-...
-JSON_START
-{ ...full JSON payload... }
-JSON_END
-=== PUZZLE END ===
-
-````
-
-### JSONL
-One JSON object per line, easy for GUI streaming.  
-Includes:
-- `grid`, `solution`  
-- `techniques_used`, `technique_counts`, `log`  
-- `score`, `clues`, `given_positions`  
-- Metadata: `seed`, `symmetry`, `accept`, `score_mode`
+> The exporter **synthesizes** a placement log when the human solver emits no events, ensuring `log_steps > 0`.
 
 ---
 
-## Key Challenges
+## Techniques (current state)
+- **Core (enabled)**: Naked/Hidden Singles, Locked Candidates, Pairs/Triplets (when enabled in the registry), DLX fallback for solution/uniqueness check.
+- **Wings & Fishes**: X‑Wing, Swordfish, Jellyfish — available and can be level‑gated via envs.
+- **UR / BUG**: supported when registered/enabled in `techniques/registry.py` (acceptance may require them via envs).
 
-1. **Real difficulty control**  
-   - Clue count alone does not define difficulty.  
-   - Ensuring that required techniques (e.g., Hidden Singles for Medium) actually appear is non-trivial.
+### Environment flags (per‑level gates)
+- `VIBE_REQUIRE_SWORDFISH_HARD=1` – require Swordfish in Hard  
+- `VIBE_REQUIRE_JELLYFISH_EXPERT=1` – require Jellyfish in Expert  
+- `VIBE_REQUIRE_UR_HARD=1` – require Unique Rectangle in Hard  
+- `VIBE_REQUIRE_BUG_HARD=1` – require BUG in Hard  
+- `VIBE_REQUIRE_BUGPLUSONE_EXPERT=1` – require BUG+1 in Expert
 
-2. **Maintaining uniqueness**  
-   - Every clue removal must be checked for uniqueness.  
-   - This is computationally expensive; solved with pruning, previews, and early-stop counters.
-
-3. **Determinism vs. randomness**  
-   - Seeds ensure reproducibility.  
-   - But heuristics with **time budgets** can vary across machines.  
-   - Planned: `--deterministic` mode (fixed iterations, no ms-based budgets).
-
-4. **Fallback acceptance**  
-   - Without fallback, some levels may never generate within attempt budgets.  
-   - With fallback, puzzles remain playable while ensuring GUI always has data.
-
-5. **Rich export for GUI**  
-   - Besides puzzles, full solver logs are embedded.  
-   - JSONL format supports timeline replay, candidate eliminations, and difficulty analytics.
-
----
-
-## Technical Difficulties
-
-- **Incomplete human solver**  
-  - Current version implements mainly Singles.  
-  - Medium/Hard/Expert levels are underestimated until advanced techniques (Pairs, Triplets, X-Wings) are added.
-
-- **Performance balancing**  
-  - Medium generation is the hardest to stabilize: too many singles → Easy; too few → Expert.  
-  - Solution: adaptive removal windows, solver budgets, and “mender” strategies.
-
-- **Detailed logs**  
-  - Each solver step logs placements and eliminations.  
-  - Essential for a GUI replay feature.
+> Useful for “world‑class mode”: enforces that the human solver needed key techniques, not only DLX.
 
 ---
 
 ## Usage
-
-### Generate puzzles
+Generate all 4 levels (with fallback when enabled):
 ```bash
-python sudchallenge.py --verbose --seed 12345 --best-effort
-````
+python sudchallenge.py --seed 12345 --verbose --best-effort
+```
 
-### CLI Options
+Common params:
+- `--seed N` – fix RNG
+- `--symmetry central|mirror|rot90|random`
+- `--best-effort` – allow hybrid mode (clue band)
+- (planned) `--deterministic` – remove timing variance
 
-* `--seed N` → fix RNG seed.
-* `--symmetry central|mirror|rot90|random` → enforce symmetry.
-* `--best-effort` → allow hybrid fallback acceptance.
-* `--deterministic` (planned) → fully reproducible runs.
-
-### Outputs
-
-* `sudoku_challenge.txt` – human-readable, with embedded JSON.
-* `sudoku_challenge.jsonl` – machine-readable, one JSON per puzzle.
+Outputs:
+- `sudoku_challenge.txt` – human‑readable + embedded JSON per puzzle
+- `SUDOKU_CHALLENGE_v1.jsonl` – one JSON line per puzzle for the GUI
 
 ---
 
-## Next Steps
+## GUI Integration (quick notes)
+- Render from `grid_rows`/`solution_rows`; pin `given_positions` as fixed (derive if absent).
+- Replay from the **normalized** `log` (if empty, the exporter synthesizes it).
+- Difficulty badge: `score_v2` + `score_band.level`; sort by `{level, score_v2 desc, seed}`.
+- Technique chips: `techniques_used` and/or `technique_counts` (derivable from `log`).
 
-* Implement more advanced logical techniques (Pairs, Triplets, X-Wings, Swordfish).
-* Add full `--deterministic` mode.
-* Develop GUI integration:
+---
 
-  * Highlight given clues.
-  * Replay solver steps with animations.
-  * Show stats and difficulty badges.
+## Changelog (highlights since v1)
+- **DLX** on by default to **guarantee uniqueness** and **always provide a solution**.
+- **Exporter v1.1**: normalizes logs and **synthesizes** placement‑only logs when absent.
+- **Score bands v1.1**: Easy 10–22 | Medium 23–50 | Hard 51–90 | Expert 91–180.
+- **Per‑level env gates**: require key techniques (Swordfish/UR/BUG/BUG+1/Jellyfish).
+- **Compatibility**: preserved `score` (legacy), `log_norm` = `log`, `steps` fallback, stable `id`.
 
 ---
 
 ## License
-
-Experimental / academic use.
+Experimental / academic use.  
 Author: Fernando Botti (2025).

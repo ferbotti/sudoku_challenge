@@ -126,3 +126,16 @@ def apply_unique_rectangle_type1(state: SudokuState, log: List[dict], step_count
 
 
 
+
+
+def apply_unique_rectangle_type2(state: SudokuState, log: list, step_counter: list, time_budget_ms: int = 160) -> bool:
+    """Stub for UR Type 2 (no-op placeholder)."""
+    return False
+
+def apply_unique_rectangle_type3(state: SudokuState, log: list, step_counter: list, time_budget_ms: int = 160) -> bool:
+    """Stub for UR Type 3 (no-op placeholder)."""
+    return False
+
+def apply_unique_rectangle_type4(state: SudokuState, log: list, step_counter: list, time_budget_ms: int = 160) -> bool:
+    """Stub for UR Type 4 (no-op placeholder)."""
+    return False

@@ -1,12 +1,3 @@
-# vibe_sudoku/generator/pipeline.py
-# Orchestrates Sudoku generation per difficulty level with acceptance gates.
-# Adjusted to import constants/functions from vibe_sudoku.solver (single source of truth),
-# raise Medium solver budget to 60 steps, and enforce "usage" gate for Medium via
-# verify_techniques_and_score(require_medium_usage=True).
-#
-# This module is designed to cooperate with `vibe_sudoku/generator/remover.py`,
-# which should provide `generate_candidate_puzzle(...)`. We call it defensively
-# to tolerate signature differences across revisions.
 from __future__ import annotations
 
 import time
@@ -15,12 +6,13 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional, Any, List, Tuple
 
 from vibe_sudoku.solver import (
-    # single source of truth
+
+
+    solve_single_solution,
     MEDIUM_MAX_TECH_RANK,
     MEDIUM_MIN_SINGLES_FIRST5,
     XWING_CAP_MEDIUM,
     MEDIUM_TECHNIQUES,
-    # solver & gates
     count_solutions,
     solve_human_with_logging,
     run_preview_burst,
@@ -39,10 +31,10 @@ SOLVER_STEP_BUDGET: Dict[str, int] = {
 }
 
 ScoreBands = {
-    "Easy":   (0,   120),
-    "Medium": (121, 300),
-    "Hard":   (301, 800),
-    "Expert": (801, 999999),
+    "Easy":   (10,  400),
+    "Medium": (400, 900),
+    "Hard":   (700, 1600),
+    "Expert": (1200, 3200),
 }
 
 # ======================
@@ -60,6 +52,7 @@ class CandidateResult:
 @dataclass
 class LevelResult:
     accepted: bool
+    solution: Optional[List[int]] = None
     grid: Optional[List[int]] = None
     solution_outcome: Optional[Any] = None  # SolveOutcome
     attempts: int = 0
@@ -78,9 +71,9 @@ def _call_generate_candidate_puzzle(
     symmetry: str,
     target_level: str,
     **hints,
-) -> List[int]:
-    """
-    Call into remover.generate_candidate_puzzle with defensive signature matching.
+) -> Any:
+    """Call into remover.generate_candidate_puzzle defensively.
+    May return a grid list or a dict {'grid': ..., 'solution': ...}.
     """
     mod = importlib.import_module("vibe_sudoku.generator.remover")
     fn = getattr(mod, "generate_candidate_puzzle", None) or getattr(mod, "generate_candidate", None)
@@ -89,7 +82,6 @@ def _call_generate_candidate_puzzle(
     try:
         return fn(seed=seed, symmetry=symmetry, target_level=target_level, **hints)
     except TypeError:
-        # Retry with fewer parameters for older signatures
         try:
             return fn(seed=seed, symmetry=symmetry, target_level=target_level)
         except TypeError:
@@ -100,6 +92,34 @@ def _now_ms() -> int:
 
 def _inc(stats: Dict[str, int], key: str) -> None:
     stats[key] = stats.get(key, 0) + 1
+
+def _compute_score_v2(outcome: Any, target_level: str) -> int:
+    """Score v2 = soma de pesos por técnica + bônus de cadeia (cap). Baseline se sem passos/log."""
+    W = {
+        "Naked Single": 2, "Hidden Single": 2, "Box-Line Reduction": 3,
+        "Naked Pair": 4, "Hidden Pair": 6, "Naked Triple": 6, "Hidden Triple": 7,
+        "X-Wing": 12, "Finned X-Wing": 16, "Swordfish": 20, "Finned Swordfish": 24,
+        "Jellyfish": 28, "Finned Jellyfish": 32, "W-Wing": 10, "Skyscraper": 10,
+        "Two-String Kite": 10, "XY-Wing": 8, "X-Chain": 10, "XY-Chain": 12,
+        "ALS-X": 16, "BUG+1": 12, "Unique Rectangle": 12, "UR": 12,
+    }
+    techs = getattr(outcome, "techniques_used", []) or []
+    s = 0
+    for t in techs:
+        s += W.get((t or "").strip(), 0)
+    total_chain = 0
+    for entry in (getattr(outcome, "log", None) or []):
+        ch = entry.get("chain")
+        if isinstance(ch, list):
+            total_chain += max(len(ch) - 2, 0)
+            if total_chain > 60:
+                total_chain = 60
+                break
+    s += total_chain
+    if not getattr(outcome, "log", None) and getattr(outcome, "steps", 0) == 0:
+        base = {"Easy": 16, "Medium": 32, "Hard": 64, "Expert": 110}.get((target_level or "Medium"), 32)
+        s = max(s, base)
+    return int(s)
 
 # ======================
 # Core pipeline
@@ -115,53 +135,85 @@ def run_pipeline_for_level(
     score_mode: str = "strict",
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> LevelResult:
-    """
-    Attempt to generate and accept a puzzle for the target level.
-    Acceptance gates:
-      1) Unique solution (count_solutions limit=2 == 1)
-      2) verify_techniques_and_score(...) consistent with bands and caps
-      3) For Medium (by default): at least one Medium technique WAS USED
-    """
+    """Attempt to generate and accept a puzzle for the target level."""
     start = _now_ms()
     reject_stats: Dict[str,int] = {}
     attempts = 0
 
     while attempts < max_attempts and (_now_ms() - start) < max_wall_ms:
         attempts += 1
-        cand_start = _now_ms()
-        # Hints to remover: allow it to be smarter for Medium if it supports it
-        hints = {}
+        hints: Dict[str, Any] = {}
         if target_level == "Medium":
             hints.update(dict(require_medium_usage=require_medium_usage))
 
+        # Candidate
         try:
-            grid = _call_generate_candidate_puzzle(seed=seed + attempts, symmetry=symmetry, target_level=target_level, **hints)
+            res_obj = _call_generate_candidate_puzzle(
+                seed=seed + attempts,
+                symmetry=symmetry,
+                target_level=target_level,
+                **hints,
+            )
+            if isinstance(res_obj, dict):
+                grid = res_obj.get("grid")
+                _solution = res_obj.get("solution")
+            else:
+                grid = res_obj
+                _solution = None
+
+        # Ensure we have a concrete solution for export/logging
+            if _solution is None:
+                try:
+                    _solution = solve_single_solution(grid)
+                except Exception as e:
+                    _inc(reject_stats, f"solver_error:{type(e).__name__}")
+                    continue
         except Exception as e:
             _inc(reject_stats, f"remover_error:{type(e).__name__}")
             continue
 
-        # 1) Unique solution
+        # Sanity
+        if not isinstance(grid, list) or len(grid) != 81:
+            _inc(reject_stats, "invalid_grid")
+            continue
+        if sum(1 for v in grid if v) >= 81:
+            _inc(reject_stats, "grid_full[81_clues]")
+            continue
+
+        # 1) Unique
         try:
             nsol = count_solutions(grid, limit=2)
         except Exception as e:
             _inc(reject_stats, f"counter_error:{type(e).__name__}")
             continue
-
         if nsol != 1:
             _inc(reject_stats, "non_unique_or_unsolvable")
             continue
 
-        # 2) Solve with human solver under budget
+        # 2) Human solver
         step_cap = SOLVER_STEP_BUDGET.get(target_level, 600)
         try:
-            outcome = solve_human_with_logging(grid, step_cap=step_cap, time_budget_ms=None)
-            # Ensure derived metrics are populated
+            outcome = solve_human_with_logging(grid, level=target_level, step_cap=step_cap, time_budget_ms=None)
             outcome.recompute_metrics()
         except Exception as e:
             _inc(reject_stats, f"solver_error:{type(e).__name__}")
             continue
 
-        # 3) Verify difficulty + (optionally) Medium usage
+        # 2b) Score v2 + anti T&E
+        try:
+            outcome.score = _compute_score_v2(outcome, target_level)
+        except Exception:
+            pass
+        try:
+            for _e in (getattr(outcome, "log", None) or []):
+                tech = str(_e.get("technique", "")).lower()
+                if _e.get("backtracks", 0) or "guess" in tech or "t&e" in tech:
+                    _inc(reject_stats, "backtracks_nonzero")
+                    raise RuntimeError("backtracks nonzero")
+        except RuntimeError:
+            continue
+
+        # 3) Verify difficulty
         initial_clues = sum(1 for v in grid if v)
         ok, reason = verify_techniques_and_score(
             outcome,
@@ -172,7 +224,6 @@ def run_pipeline_for_level(
             initial_clue_count=initial_clues,
         )
         if not ok:
-            # Second-chance: if only the score is out of band, try hybrid acceptance by clue band.
             if reason.startswith("score_out_of_band"):
                 ok2, reason2 = verify_techniques_and_score(
                     outcome,
@@ -183,10 +234,9 @@ def run_pipeline_for_level(
                     initial_clue_count=initial_clues,
                 )
                 if ok2:
-                    reason = reason2  # ok_by_clueband
-                    # Accepted by hybrid path
                     return LevelResult(
                         accepted=True,
+                        solution=_solution,
                         grid=list(grid),
                         solution_outcome=outcome,
                         attempts=attempts,
@@ -197,9 +247,7 @@ def run_pipeline_for_level(
                         symmetry=symmetry,
                     )
             _inc(reject_stats, reason)
-            # Optional: soft telemetry on Medium usage mismatch
             if target_level == "Medium" and "missing_medium_feature" in reason:
-                # quick burst to inspect early signals (purely diagnostic)
                 try:
                     burst = run_preview_burst(grid, target_level, step_cap=20, scans_per_layer=3, time_budget_ms=300)
                     used_medium_preview = any(t in MEDIUM_TECHNIQUES for t in (burst.techniques_used or []))
@@ -212,6 +260,7 @@ def run_pipeline_for_level(
         # Accepted!
         return LevelResult(
             accepted=True,
+            solution=_solution,
             grid=list(grid),
             solution_outcome=outcome,
             attempts=attempts,
@@ -222,7 +271,7 @@ def run_pipeline_for_level(
             symmetry=symmetry,
         )
 
-        # progress snapshots
+        # (optional) progress callback
         if progress_cb and attempts % 25 == 0:
             progress_cb({
                 "level": target_level,

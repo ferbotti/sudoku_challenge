@@ -9,6 +9,20 @@ from vibe_sudoku.core.grid import COL_UNITS, I_TO_RC, ROW_UNITS
 from vibe_sudoku.core.utils import now_ms
 from ..state import SudokuState
 
+
+# Helper to standardize logging with duration
+def _xwing_log(log, step_counter, units, digit, eliminations, started_ms):
+    entry = {
+        "step": (step_counter.__setitem__(0, step_counter[0] + 1) or step_counter[0]),
+        "technique": "X-Wing",
+        "digit": digit,
+        "units": units,
+        "eliminations": eliminations,
+        "duration_ms": max(0, now_ms() - started_ms),
+    }
+    log.append(entry)
+    return True
+
 def apply_xwing(
     state: SudokuState,
     log: List[dict],
@@ -72,7 +86,7 @@ def apply_xwing(
                     "rows": [f"r{r1 + 1}", f"r{r2 + 1}"],
                     "cols": [f"c{c1 + 1}", f"c{c2 + 1}"],
                 }
-                if _log_step(units, d, eliminations):
+                if _xwing_log(log, step_counter, units, d, eliminations, t0):
                     return True
         if now_ms() - t0 > time_budget_ms:
             return progressed
@@ -105,7 +119,7 @@ def apply_xwing(
                     "cols": [f"c{c1 + 1}", f"c{c2 + 1}"],
                     "rows": [f"r{r1 + 1}", f"r{r2 + 1}"],
                 }
-                if _log_step(units, d, eliminations):
+                if _xwing_log(log, step_counter, units, d, eliminations, t0):
                     return True
         if now_ms() - t0 > time_budget_ms:
             return progressed
